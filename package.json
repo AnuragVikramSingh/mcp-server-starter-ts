@@ -28,7 +28,12 @@
     "boilerplate",
     "starter"
   ],
+  "author": "Anurag Vikram Singh",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AnuragVikramSingh/mcp-server-starter-ts.git"
+  },
   "engines": {
     "node": ">=22.0.0"
   },
