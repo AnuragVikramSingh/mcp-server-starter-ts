@@ -1,0 +1,73 @@
+services:
+  # ─────────────────────────────────────────────────────────────
+  # Keycloak — OAuth 2.1 Authorization Server
+  # Admin console: http://localhost:8080 (admin/admin)
+  # ─────────────────────────────────────────────────────────────
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.2
+    container_name: mcp-keycloak
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HTTP_PORT: 8080
+    ports:
+      - "8080:8080"
+    command: start-dev
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/8080 && echo -e 'GET /realms/master HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && timeout 2 cat <&3 | grep -q 'master'"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 30s
+
+  # ─────────────────────────────────────────────────────────────
+  # Keycloak Init — Provisions realm, client, and test user
+  # Runs once and exits after setup is complete.
+  # ─────────────────────────────────────────────────────────────
+  keycloak-init:
+    image: alpine/curl:latest
+    container_name: mcp-keycloak-init
+    volumes:
+      - ./scripts/keycloak-init.sh:/init.sh:ro
+    entrypoint: ["/bin/sh", "/init.sh"]
+    environment:
+      KEYCLOAK_URL: http://keycloak:8080
+      KC_ADMIN_USER: admin
+      KC_ADMIN_PASS: admin
+      KC_REALM: mcp
+      KC_CLIENT_ID: mcp-client
+      KC_CLIENT_SECRET: mcp-client-secret
+      KC_TEST_USER: mcpuser
+      KC_TEST_PASS: mcppass
+    depends_on:
+      keycloak:
+        condition: service_healthy
+
+  # ─────────────────────────────────────────────────────────────
+  # MCP Server — Your application (Streamable HTTP transport)
+  # Endpoint: http://localhost:3000/mcp
+  # ─────────────────────────────────────────────────────────────
+  mcp-server:
+    build: .
+    container_name: mcp-server
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: "3000"
+      LOG_LEVEL: info
+      LOG_FORMAT: text
+      # Authentication
+      MCP_AUTH_ENABLED: "true"
+      # JWKS URL (internal Docker network — server-to-server)
+      MCP_JWKS_URL: http://keycloak:8080/realms/mcp/protocol/openid-connect/certs
+      # OAuth discovery (external URLs — what clients see)
+      MCP_OAUTH_ISSUER: http://localhost:8080/realms/mcp
+      MCP_OAUTH_AUTHORIZATION_ENDPOINT: http://localhost:8080/realms/mcp/protocol/openid-connect/auth
+      MCP_OAUTH_TOKEN_ENDPOINT: http://localhost:8080/realms/mcp/protocol/openid-connect/token
+      MCP_OAUTH_REGISTRATION_ENDPOINT: http://localhost:8080/realms/mcp/clients-registrations/openid-connect
+      MCP_RESOURCE_SERVER_URL: http://localhost:3000
+    depends_on:
+      keycloak:
+        condition: service_healthy
+      keycloak-init:
+        condition: service_completed_successfully
