@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto";
-import type { Request, Response } from "express";
+import type { Request, Response, NextFunction } from "express";
+import type { Server } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { ServerConfig } from "./config.js";
 import { Logger } from "./logger.js";
+import { AuthMiddleware } from "./auth/index.js";
+import { OAuthDiscovery } from "./auth/oauth-discovery.js";
+import type { AuthConfig } from "./auth/index.js";
 import {
   ToolRegistry,
   ResourceRegistry,
@@ -16,9 +20,13 @@ export class MCPServerApp {
   private config: ServerConfig;
   private logger: Logger;
   private transports: Record<string, StreamableHTTPServerTransport> = {};
+  private authConfig?: AuthConfig;
+  private httpServer?: Server;
+  private startedAt: number = Date.now();
 
-  constructor(config?: ServerConfig) {
+  constructor(config?: ServerConfig, authConfig?: AuthConfig) {
     this.config = config ?? new ServerConfig();
+    this.authConfig = authConfig;
     this.logger = new Logger("MCPServerApp");
   }
 
@@ -42,6 +50,27 @@ export class MCPServerApp {
   public async start(): Promise<void> {
     const app = createMcpExpressApp();
     const port = this.config.port;
+
+    // Request ID middleware — adds X-Request-Id to every response
+    app.use(this.requestIdMiddleware());
+
+    // Rate limiting
+    app.use(this.rateLimitMiddleware());
+
+    // Health check endpoints (no auth required)
+    app.get("/health", this.healthHandler());
+    app.get("/ready", this.readyHandler());
+
+    // Apply authentication middleware
+    const auth = new AuthMiddleware(this.authConfig);
+    app.use(auth.middleware());
+
+    // OAuth 2.1 Protected Resource Metadata (RFC 9728)
+    const oauthDiscovery = new OAuthDiscovery();
+    app.get(
+      "/.well-known/oauth-protected-resource",
+      oauthDiscovery.protectedResourceMetadata()
+    );
 
     app.post("/mcp", async (req: Request, res: Response) => {
       const sessionId = req.headers["mcp-session-id"] as string | undefined;
@@ -110,20 +139,140 @@ export class MCPServerApp {
 
     this.registerShutdownHandlers();
 
-    app.listen(port, () => {
+    this.httpServer = app.listen(port, () => {
+      this.startedAt = Date.now();
       this.logger.info(
         `${this.config.name} v${this.config.version} running on http://localhost:${port}/mcp`
       );
     });
   }
 
-  private registerShutdownHandlers(): void {
-    const shutdown = async () => {
-      this.logger.info("Shutting down gracefully...");
-      for (const sessionId of Object.keys(this.transports)) {
-        await this.transports[sessionId].close();
-        delete this.transports[sessionId];
+  // ─── Middleware ──────────────────────────────────────────────────────
+
+  /**
+   * Adds a unique X-Request-Id header to every response for tracing.
+   */
+  private requestIdMiddleware() {
+    return (req: Request, res: Response, next: NextFunction) => {
+      const requestId =
+        (req.headers["x-request-id"] as string) ?? randomUUID();
+      res.setHeader("X-Request-Id", requestId);
+      next();
+    };
+  }
+
+  /**
+   * Simple in-memory rate limiter.
+   * Limits each IP to a configurable number of requests per window.
+   */
+  private rateLimitMiddleware() {
+    const windowMs = parseInt(
+      process.env.RATE_LIMIT_WINDOW_MS ?? "60000",
+      10
+    );
+    const maxRequests = parseInt(
+      process.env.RATE_LIMIT_MAX ?? "100",
+      10
+    );
+    const hits = new Map<string, { count: number; resetAt: number }>();
+
+    return (req: Request, res: Response, next: NextFunction) => {
+      const ip = req.ip ?? req.socket.remoteAddress ?? "unknown";
+      const now = Date.now();
+      const entry = hits.get(ip);
+
+      if (!entry || now > entry.resetAt) {
+        hits.set(ip, { count: 1, resetAt: now + windowMs });
+        next();
+        return;
       }
+
+      entry.count++;
+
+      if (entry.count > maxRequests) {
+        res.status(429).json({
+          jsonrpc: "2.0",
+          error: {
+            code: -32001,
+            message: "Too many requests. Please try again later.",
+          },
+          id: null,
+        });
+        return;
+      }
+
+      next();
+    };
+  }
+
+  // ─── Health Checks ───────────────────────────────────────────────────
+
+  /**
+   * Liveness probe — is the process alive?
+   */
+  private healthHandler() {
+    return (_req: Request, res: Response) => {
+      res.json({
+        status: "ok",
+        uptime: Math.floor((Date.now() - this.startedAt) / 1000),
+        timestamp: new Date().toISOString(),
+      });
+    };
+  }
+
+  /**
+   * Readiness probe — is the server ready to accept traffic?
+   */
+  private readyHandler() {
+    return (_req: Request, res: Response) => {
+      const activeSessions = Object.keys(this.transports).length;
+      res.json({
+        status: "ready",
+        activeSessions,
+        timestamp: new Date().toISOString(),
+      });
+    };
+  }
+
+  // ─── Shutdown ────────────────────────────────────────────────────────
+
+  private registerShutdownHandlers(): void {
+    let shuttingDown = false;
+    const shutdownTimeout = parseInt(
+      process.env.SHUTDOWN_TIMEOUT_MS ?? "10000",
+      10
+    );
+
+    const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+
+      this.logger.info("Shutting down gracefully...");
+
+      // Stop accepting new connections
+      if (this.httpServer) {
+        this.httpServer.close();
+      }
+
+      // Close all active transport sessions
+      const closePromises = Object.keys(this.transports).map(
+        async (sessionId) => {
+          try {
+            await this.transports[sessionId].close();
+          } catch {
+            // Ignore errors during shutdown
+          }
+          delete this.transports[sessionId];
+        }
+      );
+
+      // Wait for sessions to close, but not forever
+      await Promise.race([
+        Promise.all(closePromises),
+        new Promise((resolve) => setTimeout(resolve, shutdownTimeout)),
+      ]);
+
+      this.logger.info("Shutdown complete");
       process.exit(0);
     };
 

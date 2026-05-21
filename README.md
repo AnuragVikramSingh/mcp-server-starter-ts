@@ -1,6 +1,6 @@
 # mcp-server-starter-ts
 
-An enterprise-ready starter for building [Model Context Protocol (MCP)](https://modelcontextprotocol.io) servers in TypeScript with Streamable HTTP transport and a clean class-based architecture.
+An enterprise-ready starter for building [Model Context Protocol (MCP)](https://modelcontextprotocol.io) servers in TypeScript with Streamable HTTP transport, OAuth 2.1 authentication, and a clean class-based architecture.
 
 Build custom tools, resources, and prompts that any MCP-compatible AI client can discover and use — no per-client integration needed.
 
@@ -11,26 +11,103 @@ Build custom tools, resources, and prompts that any MCP-compatible AI client can
 - ✅ **Node.js 22+ LTS** — Targeting latest LTS with ES2024 features
 - ✅ **All 3 MCP Primitives** — Tools, Resources, and Prompts with examples
 - ✅ **Streamable HTTP Transport** — Network-ready, supports multiple clients, deployable as a service
+- ✅ **OAuth 2.1 Authentication** — Keycloak integration, JWT validation, RFC 9728 discovery
+- ✅ **Docker Compose** — One command to run MCP server + Keycloak (auth server)
+- ✅ **Structured Logger** — Level filtering, JSON output, color coding, file rotation
+- ✅ **Health Checks** — `/health` and `/ready` endpoints for Docker/K8s probes
+- ✅ **Rate Limiting** — Per-IP request throttling, configurable via env vars
+- ✅ **Request Tracing** — `X-Request-Id` header on every response
+- ✅ **Graceful Shutdown** — Waits for in-flight requests before exiting
 - ✅ **Modular Architecture** — One class per capability, easy to extend
 - ✅ **Dev Mode** — Hot-reload with `tsx watch` during development
 - ✅ **MCP Inspector** — Built-in script to test with the official inspector
 
 ## Quick Start
 
+### Option 1: Docker Compose (Recommended — includes auth)
+
 ```bash
-# Clone the repo
 git clone https://github.com/AnuragVikramSingh/mcp-server-starter-ts.git
 cd mcp-server-starter-ts
 
-# Install dependencies
+# Start everything (Keycloak + MCP server)
+docker compose up --build
+```
+
+This starts:
+- **Keycloak** (auth server) at `http://localhost:8080` (admin/admin)
+- **MCP Server** at `http://localhost:3000/mcp` (auth-protected)
+
+A one-shot init container auto-provisions the Keycloak realm, client, and test user.
+
+**Default test credentials:** `mcpuser` / `mcppass`
+
+### Option 2: Local Development (no auth)
+
+```bash
+git clone https://github.com/AnuragVikramSingh/mcp-server-starter-ts.git
+cd mcp-server-starter-ts
+
 npm install
-
-# Build
 npm run build
-
-# Run
 npm start
 ```
+
+Without auth env vars, the server runs with authentication disabled.
+
+## Authentication
+
+The server supports two auth modes, controlled by environment variables:
+
+### Mode 1: No Auth (default for local dev)
+
+```bash
+npm run dev
+```
+
+No env vars set → all requests pass through.
+
+### Mode 2: OAuth 2.1 with Keycloak (production)
+
+```bash
+docker compose up --build
+```
+
+Full OAuth 2.1 flow:
+1. Client hits `/mcp` → gets `401` with `WWW-Authenticate` header
+2. Client fetches `/.well-known/oauth-protected-resource` → discovers Keycloak
+3. Client registers dynamically with Keycloak (RFC 7591)
+4. Client opens browser → user logs in with `mcpuser` / `mcppass`
+5. Client receives JWT → sends it with every request
+6. Server validates JWT via Keycloak's JWKS endpoint
+
+**Test it manually:**
+
+```bash
+# Get a token from Keycloak
+TOKEN=$(curl -s -X POST http://localhost:8080/realms/mcp/protocol/openid-connect/token \
+  -d 'grant_type=password' \
+  -d 'client_id=mcp-client' \
+  -d 'client_secret=mcp-client-secret' \
+  -d 'username=mcpuser' \
+  -d 'password=mcppass' | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
+
+# Call the MCP server
+curl -X POST http://localhost:3000/mcp \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}},"id":1}'
+```
+
+### Auth Environment Variables
+
+| Variable | Description | Example |
+|----------|-------------|---------|
+| `MCP_AUTH_ENABLED` | Force enable/disable auth | `true` or `false` |
+| `MCP_JWT_SECRET` | HMAC secret for HS256 JWTs | `my-secret` |
+| `MCP_JWKS_URL` | JWKS endpoint for RS256 JWTs | `http://localhost:8080/realms/mcp/protocol/openid-connect/certs` |
+| `MCP_OAUTH_ISSUER` | OAuth issuer URL | `http://localhost:8080/realms/mcp` |
+| `MCP_RESOURCE_SERVER_URL` | This server's canonical URL | `http://localhost:3000` |
 
 ## Development
 
@@ -57,34 +134,64 @@ npm run format:check
 npm run inspector
 ```
 
+## Logger
+
+The built-in logger supports level filtering, JSON output, colors, and file rotation.
+
+| Env Var | Values | Default |
+|---------|--------|---------|
+| `LOG_LEVEL` | `debug`, `info`, `warn`, `error`, `silent` | `info` |
+| `LOG_FORMAT` | `text`, `json` | `text` |
+| `LOG_FILE` | File path for log output | none |
+
+```bash
+# Production: JSON logs, warnings only, write to file
+LOG_LEVEL=warn LOG_FORMAT=json LOG_FILE=./logs/mcp.log npm start
+
+# Development: verbose with colors
+LOG_LEVEL=debug npm run dev
+```
+
 ## Project Structure
 
 ```
-src/
-├── index.ts                        # Entry point (reads version from package.json)
-├── server.ts                       # MCPServerApp class — Streamable HTTP transport
-├── config.ts                       # Server configuration
-├── logger.ts                       # Stderr logger utility
-├── common/
-│   ├── base-registry.ts           # BaseCapability + BaseRegistry abstract classes
-│   ├── base-types.ts              # BaseTool, BaseResource, BasePrompt classes
-│   ├── tool-response.ts           # ToolResponse helper for consistent responses
-│   └── index.ts                    # Barrel export
-├── registries/
-│   ├── tool.registry.ts           # ToolRegistry
-│   ├── resource.registry.ts      # ResourceRegistry
-│   ├── prompt.registry.ts        # PromptRegistry
-│   └── index.ts                    # Barrel export
-├── tools/
-│   ├── hello-world.tool.ts        # Example: simple I/O
-│   ├── calculator.tool.ts         # Example: enums + error handling
-│   └── fetch-json.tool.ts         # Example: async HTTP with timeout
-├── resources/
-│   ├── server-info.resource.ts    # Example: server metadata (reads from config)
-│   └── environment.resource.ts    # Example: resource template with URI patterns
-└── prompts/
-    ├── code-review.prompt.ts      # Example: code review template
-    └── summarize.prompt.ts        # Example: summarization template
+├── .env.example                    # All available env vars documented
+├── docker-compose.yml              # Keycloak + MCP server
+├── Dockerfile                      # Multi-stage build
+├── scripts/
+│   ├── setup-keycloak.sh          # Manual Keycloak setup (alternative to Docker)
+│   └── keycloak-init.sh           # Auto-provisioning (used by Docker Compose)
+└── src/
+    ├── index.ts                    # Entry point
+    ├── server.ts                   # MCPServerApp — HTTP transport, rate limit, health checks
+    ├── config.ts                   # Server configuration
+    ├── logger.ts                   # Structured logger (levels, JSON, colors, file rotation)
+    ├── auth/
+    │   ├── auth-middleware.ts     # Express auth middleware (OAuth 2.1 compliant)
+    │   ├── oauth-discovery.ts     # RFC 9728 discovery endpoints
+    │   ├── jwt.validator.ts       # JWT validation (HS256 + RS256/JWKS)
+    │   ├── types.ts               # Auth interfaces
+    │   └── index.ts
+    ├── common/
+    │   ├── base-registry.ts       # BaseCapability + BaseRegistry<T>
+    │   ├── base-types.ts          # BaseTool, BaseResource, BasePrompt
+    │   ├── tool-response.ts       # ToolResponse helper
+    │   └── index.ts
+    ├── registries/
+    │   ├── tool.registry.ts
+    │   ├── resource.registry.ts
+    │   ├── prompt.registry.ts
+    │   └── index.ts
+    ├── tools/
+    │   ├── hello-world.tool.ts
+    │   ├── calculator.tool.ts
+    │   └── fetch-json.tool.ts
+    ├── resources/
+    │   ├── server-info.resource.ts
+    │   └── environment.resource.ts
+    └── prompts/
+        ├── code-review.prompt.ts
+        └── summarize.prompt.ts
 ```
 
 ## Adding Your Own Tools
@@ -93,7 +200,8 @@ src/
 
 ```typescript
 import { z } from "zod";
-import { BaseTool, ToolResponse } from "../common/index.js";
+import { BaseTool } from "../common/index.js";
+import { ToolResponse } from "../common/index.js";
 
 export class MyAwesomeTool extends BaseTool {
   public register(): void {
@@ -105,16 +213,11 @@ export class MyAwesomeTool extends BaseTool {
         param2: z.number().optional().describe("Optional numeric param"),
       },
       async ({ param1, param2 }) => {
-        const result = this.doSomething(param1, param2);
-        return {
-          content: [{ type: "text", text: result }],
-        };
+        return ToolResponse.success(
+          `Processed: ${param1}, ${param2 ?? "N/A"}`
+        );
       }
     );
-  }
-
-  private doSomething(param1: string, param2?: number): string {
-    return `Processed: ${param1}, ${param2 ?? "N/A"}`;
   }
 }
 ```
@@ -193,7 +296,7 @@ export class MyTemplatePrompt extends BasePrompt {
 
 The server starts on `http://localhost:3000/mcp` by default (configurable via `PORT` env var).
 
-Add the following to your client's MCP configuration file:
+Add the following to your MCP client's configuration:
 
 ```json
 {
@@ -205,6 +308,75 @@ Add the following to your client's MCP configuration file:
 }
 ```
 
+When auth is enabled, spec-compliant MCP clients will:
+1. Receive a `401` with a `WWW-Authenticate` header
+2. Fetch `/.well-known/oauth-protected-resource` to discover Keycloak
+3. Register dynamically and open a browser for login
+4. Use the test credentials: `mcpuser` / `mcppass`
+
+No token or auth configuration needed in the client — just the URL.
+
+### MCP Inspector (Testing)
+
+```bash
+npm run inspector
+```
+
+### cURL (Manual Testing)
+
+```bash
+# Without auth (local dev mode)
+curl -X POST http://localhost:3000/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}},"id":1}'
+
+# With auth (Docker Compose mode)
+TOKEN=$(curl -s -X POST http://localhost:8080/realms/mcp/protocol/openid-connect/token \
+  -d 'grant_type=client_credentials' \
+  -d 'client_id=mcp-client' \
+  -d 'client_secret=mcp-client-secret' | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
+
+curl -X POST http://localhost:3000/mcp \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}},"id":1}'
+```
+
+## API Endpoints
+
+| Endpoint | Method | Auth | Description |
+|----------|--------|------|-------------|
+| `/mcp` | POST | Yes | MCP protocol messages |
+| `/mcp` | GET | Yes | SSE streaming (existing sessions) |
+| `/mcp` | DELETE | Yes | Session teardown |
+| `/health` | GET | No | Liveness probe (uptime, timestamp) |
+| `/ready` | GET | No | Readiness probe (active sessions) |
+| `/.well-known/oauth-protected-resource` | GET | No | OAuth 2.1 discovery (RFC 9728) |
+
+## Rate Limiting
+
+The server includes per-IP rate limiting. Configure via environment variables:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RATE_LIMIT_MAX` | `100` | Max requests per IP per window |
+| `RATE_LIMIT_WINDOW_MS` | `60000` | Time window in milliseconds |
+
+Exceeding the limit returns HTTP 429 with a JSON-RPC error.
+
+## Request Tracing
+
+Every response includes an `X-Request-Id` header. If the client sends one, it's preserved; otherwise a UUID is generated. Use this to correlate logs across services.
+
+## Graceful Shutdown
+
+On `SIGINT` or `SIGTERM`:
+1. Stops accepting new connections
+2. Closes all active MCP sessions
+3. Waits up to `SHUTDOWN_TIMEOUT_MS` (default: 10s) for in-flight requests
+4. Force-exits if timeout is reached
 
 ## Example Tools Included
 
@@ -220,8 +392,10 @@ Add the following to your client's MCP configuration file:
 - **Language:** TypeScript 6
 - **MCP SDK:** `@modelcontextprotocol/sdk` ^1.29.0
 - **Validation:** Zod 4
+- **Auth:** OAuth 2.1 / Keycloak / JWT (RS256 + HS256)
 - **Linting:** ESLint 10 (flat config) + typescript-eslint
 - **Formatting:** Prettier 3
+- **Containerization:** Docker + Docker Compose
 - **Dev Tools:** tsx (hot-reload), MCP Inspector
 
 ## Contributing
