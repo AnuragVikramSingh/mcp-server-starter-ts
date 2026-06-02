@@ -16,10 +16,20 @@ export class JwtValidator implements AuthValidator {
   private jwksUrl?: string;
   private jwksCache?: { keys: JWK[]; fetchedAt: number };
   private jwksCacheTtl = 300_000; // 5 minutes
+  private expectedIssuer?: string;
+  private expectedAudience?: string;
 
-  constructor(options?: { secret?: string; jwksUrl?: string }) {
+  constructor(options?: {
+    secret?: string;
+    jwksUrl?: string;
+    issuer?: string;
+    audience?: string;
+  }) {
     this.secret = options?.secret ?? process.env.MCP_JWT_SECRET;
     this.jwksUrl = options?.jwksUrl ?? process.env.MCP_JWKS_URL;
+    this.expectedIssuer = options?.issuer ?? process.env.MCP_OAUTH_ISSUER;
+    this.expectedAudience =
+      options?.audience ?? process.env.MCP_RESOURCE_SERVER_URL;
 
     if (!this.secret && !this.jwksUrl) {
       throw new Error(
@@ -84,6 +94,21 @@ export class JwtValidator implements AuthValidator {
       throw new Error(`Unsupported algorithm: ${header.alg}`);
     }
 
+    // Validate issuer
+    if (this.expectedIssuer && payload.iss !== this.expectedIssuer) {
+      throw new Error("Invalid issuer");
+    }
+
+    // Validate audience
+    if (this.expectedAudience) {
+      const audiences = Array.isArray(payload.aud)
+        ? payload.aud
+        : [payload.aud];
+      if (!audiences.includes(this.expectedAudience)) {
+        throw new Error("Invalid audience");
+      }
+    }
+
     return payload;
   }
 
@@ -123,7 +148,7 @@ export class JwtValidator implements AuthValidator {
     const cryptoKey = await crypto.subtle.importKey(
       "jwk",
       key,
-      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      { name: "RSASSA-PKCS1-v1_5", hash: this.getHashAlgorithm(header.alg) },
       false,
       ["verify"]
     );
@@ -144,6 +169,19 @@ export class JwtValidator implements AuthValidator {
     if (!valid) {
       throw new Error("Invalid signature");
     }
+  }
+
+  private getHashAlgorithm(alg: string): string {
+    const algMap: Record<string, string> = {
+      RS256: "SHA-256",
+      RS384: "SHA-384",
+      RS512: "SHA-512",
+    };
+    const hash = algMap[alg];
+    if (!hash) {
+      throw new Error(`Unsupported JWKS algorithm: ${alg}`);
+    }
+    return hash;
   }
 
   private async fetchJwks(): Promise<JWK[]> {

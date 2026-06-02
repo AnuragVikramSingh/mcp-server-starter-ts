@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Request, Response, NextFunction } from "express";
+import { json } from "express";
 import type { Server } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -50,6 +51,12 @@ export class MCPServerApp {
   public async start(): Promise<void> {
     const app = createMcpExpressApp();
     const port = this.config.port;
+
+    // Request body size limit
+    app.use(json({ limit: "1mb" }));
+
+    // CORS
+    app.use(this.corsMiddleware());
 
     // Request ID middleware — adds X-Request-Id to every response
     app.use(this.requestIdMiddleware());
@@ -157,6 +164,32 @@ export class MCPServerApp {
       const requestId =
         (req.headers["x-request-id"] as string) ?? randomUUID();
       res.setHeader("X-Request-Id", requestId);
+      next();
+    };
+  }
+
+  /**
+   * CORS middleware - sets cross-origin headers and handles preflight requests.
+   */
+  private corsMiddleware() {
+    const allowedOrigin = process.env.CORS_ORIGIN ?? "*";
+
+    return (req: Request, res: Response, next: NextFunction) => {
+      res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
+      res.setHeader(
+        "Access-Control-Allow-Methods",
+        "GET, POST, DELETE, OPTIONS"
+      );
+      res.setHeader(
+        "Access-Control-Allow-Headers",
+        "Content-Type, Authorization, Mcp-Session-Id, X-Request-Id"
+      );
+
+      if (req.method === "OPTIONS") {
+        res.status(204).end();
+        return;
+      }
+
       next();
     };
   }
