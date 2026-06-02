@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { AuthValidator, AuthResult } from "./types.js";
+import { Logger } from "../logger.js";
 
 /**
  * Validates requests using JWT tokens.
@@ -12,6 +13,7 @@ import type { AuthValidator, AuthResult } from "./types.js";
  * use MCP_JWKS_URL pointing to the provider's /.well-known/jwks.json endpoint.
  */
 export class JwtValidator implements AuthValidator {
+  private logger = new Logger("JwtValidator");
   private secret?: string;
   private jwksUrl?: string;
   private jwksCache?: { keys: JWK[]; fetchedAt: number };
@@ -36,6 +38,13 @@ export class JwtValidator implements AuthValidator {
         "JwtValidator: No secret or JWKS URL configured. " +
           "Set MCP_JWT_SECRET or MCP_JWKS_URL env var."
       );
+    }
+
+    if (!this.expectedIssuer) {
+      this.logger.warn("MCP_OAUTH_ISSUER not set - issuer validation disabled");
+    }
+    if (!this.expectedAudience) {
+      this.logger.warn("MCP_RESOURCE_SERVER_URL not set - audience validation disabled");
     }
   }
 
