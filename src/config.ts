@@ -10,7 +10,14 @@ export class ServerConfig {
     this.description =
       options?.description ??
       "An enterprise-ready TypeScript starter for building MCP servers";
-    this.port = options?.port ?? parseInt(process.env.PORT ?? "3000", 10);
+
+    const port = options?.port ?? parseInt(process.env.PORT ?? "3000", 10);
+    if (isNaN(port) || port < 1 || port > 65535) {
+      throw new Error(
+        `Invalid PORT: must be a number between 1 and 65535, got '${process.env.PORT ?? options?.port}'`
+      );
+    }
+    this.port = port;
   }
 }
 

@@ -199,14 +199,21 @@ export class MCPServerApp {
    * Limits each IP to a configurable number of requests per window.
    */
   private rateLimitMiddleware() {
-    const windowMs = parseInt(
-      process.env.RATE_LIMIT_WINDOW_MS ?? "60000",
-      10
-    );
-    const maxRequests = parseInt(
-      process.env.RATE_LIMIT_MAX ?? "100",
-      10
-    );
+    let windowMs = parseInt(process.env.RATE_LIMIT_WINDOW_MS ?? "60000", 10);
+    if (isNaN(windowMs) || windowMs <= 0) {
+      this.logger.warn(
+        `Invalid RATE_LIMIT_WINDOW_MS value '${process.env.RATE_LIMIT_WINDOW_MS}', using default 60000`
+      );
+      windowMs = 60000;
+    }
+
+    let maxRequests = parseInt(process.env.RATE_LIMIT_MAX ?? "100", 10);
+    if (isNaN(maxRequests) || maxRequests <= 0) {
+      this.logger.warn(
+        `Invalid RATE_LIMIT_MAX value '${process.env.RATE_LIMIT_MAX}', using default 100`
+      );
+      maxRequests = 100;
+    }
     const hits = new Map<string, { count: number; resetAt: number }>();
 
     // Periodic cleanup of expired entries to prevent memory leaks

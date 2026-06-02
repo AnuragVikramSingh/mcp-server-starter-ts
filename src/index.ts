@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 
-import { createRequire } from "module";
+import { readFileSync } from "node:fs";
 import { MCPServerApp } from "./server.js";
 import { ServerConfig } from "./config.js";
 
-const require = createRequire(import.meta.url);
-const pkg = require("../package.json");
+const pkg = JSON.parse(
+  readFileSync(new URL("../package.json", import.meta.url), "utf-8")
+) as { name: string; version: string; description: string };
 
 const config = new ServerConfig({
   name: pkg.name,

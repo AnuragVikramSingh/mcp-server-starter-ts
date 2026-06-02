@@ -6,13 +6,13 @@ import type { Request, Response } from "express";
  */
 export interface OAuthDiscoveryConfig {
   /** The canonical URL of this MCP server (resource server). */
-  resourceServerUrl: string;
+  resourceServerUrl?: string;
   /** The OAuth 2.1 authorization server issuer URL. */
-  issuer: string;
+  issuer?: string;
   /** Authorization endpoint URL. */
-  authorizationEndpoint: string;
+  authorizationEndpoint?: string;
   /** Token endpoint URL. */
-  tokenEndpoint: string;
+  tokenEndpoint?: string;
   /** Dynamic client registration endpoint URL (RFC 7591). */
   registrationEndpoint?: string;
   /** Scopes supported by this resource server. */
@@ -34,25 +34,17 @@ export class OAuthDiscovery {
   constructor(config?: Partial<OAuthDiscoveryConfig>) {
     this.config = {
       resourceServerUrl:
-        config?.resourceServerUrl ??
-        process.env.MCP_RESOURCE_SERVER_URL ??
-        "http://localhost:3000",
+        config?.resourceServerUrl ?? process.env.MCP_RESOURCE_SERVER_URL,
       issuer:
-        config?.issuer ??
-        process.env.MCP_OAUTH_ISSUER ??
-        "http://localhost:8080/realms/mcp",
+        config?.issuer ?? process.env.MCP_OAUTH_ISSUER,
       authorizationEndpoint:
         config?.authorizationEndpoint ??
-        process.env.MCP_OAUTH_AUTHORIZATION_ENDPOINT ??
-        "http://localhost:8080/realms/mcp/protocol/openid-connect/auth",
+        process.env.MCP_OAUTH_AUTHORIZATION_ENDPOINT,
       tokenEndpoint:
-        config?.tokenEndpoint ??
-        process.env.MCP_OAUTH_TOKEN_ENDPOINT ??
-        "http://localhost:8080/realms/mcp/protocol/openid-connect/token",
+        config?.tokenEndpoint ?? process.env.MCP_OAUTH_TOKEN_ENDPOINT,
       registrationEndpoint:
         config?.registrationEndpoint ??
-        process.env.MCP_OAUTH_REGISTRATION_ENDPOINT ??
-        "http://localhost:8080/realms/mcp/clients-registrations/openid-connect",
+        process.env.MCP_OAUTH_REGISTRATION_ENDPOINT,
       scopesSupported: config?.scopesSupported ?? [
         "openid",
         "profile",
@@ -67,12 +59,21 @@ export class OAuthDiscovery {
    */
   public protectedResourceMetadata() {
     return (_req: Request, res: Response) => {
-      res.json({
-        resource: this.config.resourceServerUrl,
-        authorization_servers: [this.config.issuer],
-        scopes_supported: this.config.scopesSupported,
+      const metadata: Record<string, unknown> = {
         bearer_methods_supported: ["header"],
-      });
+      };
+
+      if (this.config.resourceServerUrl) {
+        metadata.resource = this.config.resourceServerUrl;
+      }
+      if (this.config.issuer) {
+        metadata.authorization_servers = [this.config.issuer];
+      }
+      if (this.config.scopesSupported) {
+        metadata.scopes_supported = this.config.scopesSupported;
+      }
+
+      res.json(metadata);
     };
   }
 
@@ -81,6 +82,9 @@ export class OAuthDiscovery {
    * MCP clients parse this to discover the resource metadata URL.
    */
   public getWwwAuthenticateHeader(): string {
+    if (!this.config.resourceServerUrl) {
+      return "Bearer";
+    }
     const metadataUrl = `${this.config.resourceServerUrl}/.well-known/oauth-protected-resource`;
     return `Bearer resource_metadata="${metadataUrl}"`;
   }

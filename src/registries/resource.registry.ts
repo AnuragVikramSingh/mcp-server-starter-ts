@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { BaseRegistry, BaseResource } from "../common/index.js";
 import { ServerConfig } from "../config.js";
 import { ServerInfoResource } from "../resources/server-info.resource.js";
-import { DocsResource } from "../resources/environment.resource.js";
+import { DocsResource } from "../resources/docs.resource.js";
 
 export class ResourceRegistry extends BaseRegistry<BaseResource> {
   private config: ServerConfig;
