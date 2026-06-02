@@ -27,7 +27,6 @@ export abstract class BaseRegistry<T extends BaseCapability> {
     registryName: string
   ) {
     this.logger = new Logger(registryName);
-    this.items = this.createItems();
   }
 
   /**
@@ -39,6 +38,7 @@ export abstract class BaseRegistry<T extends BaseCapability> {
    * Register all capabilities with the MCP server.
    */
   public register(): void {
+    this.items = this.createItems();
     for (const item of this.items) {
       item.register();
     }

@@ -176,6 +176,17 @@ export class MCPServerApp {
     );
     const hits = new Map<string, { count: number; resetAt: number }>();
 
+    // Periodic cleanup of expired entries to prevent memory leaks
+    const cleanupInterval = setInterval(() => {
+      const now = Date.now();
+      for (const [key, entry] of hits) {
+        if (now > entry.resetAt) {
+          hits.delete(key);
+        }
+      }
+    }, windowMs);
+    cleanupInterval.unref();
+
     return (req: Request, res: Response, next: NextFunction) => {
       const ip = req.ip ?? req.socket.remoteAddress ?? "unknown";
       const now = Date.now();
