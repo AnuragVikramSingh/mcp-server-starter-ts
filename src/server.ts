@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Request, Response, NextFunction } from "express";
+import { json } from "express";
 import type { Server } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -50,6 +51,12 @@ export class MCPServerApp {
   public async start(): Promise<void> {
     const app = createMcpExpressApp();
     const port = this.config.port;
+
+    // Request body size limit
+    app.use(json({ limit: "1mb" }));
+
+    // CORS
+    app.use(this.corsMiddleware());
 
     // Request ID middleware — adds X-Request-Id to every response
     app.use(this.requestIdMiddleware());
@@ -162,19 +169,63 @@ export class MCPServerApp {
   }
 
   /**
+   * CORS middleware - sets cross-origin headers and handles preflight requests.
+   */
+  private corsMiddleware() {
+    const allowedOrigin = process.env.CORS_ORIGIN ?? "*";
+
+    return (req: Request, res: Response, next: NextFunction) => {
+      res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
+      res.setHeader(
+        "Access-Control-Allow-Methods",
+        "GET, POST, DELETE, OPTIONS"
+      );
+      res.setHeader(
+        "Access-Control-Allow-Headers",
+        "Content-Type, Authorization, Mcp-Session-Id, X-Request-Id"
+      );
+
+      if (req.method === "OPTIONS") {
+        res.status(204).end();
+        return;
+      }
+
+      next();
+    };
+  }
+
+  /**
    * Simple in-memory rate limiter.
    * Limits each IP to a configurable number of requests per window.
    */
   private rateLimitMiddleware() {
-    const windowMs = parseInt(
-      process.env.RATE_LIMIT_WINDOW_MS ?? "60000",
-      10
-    );
-    const maxRequests = parseInt(
-      process.env.RATE_LIMIT_MAX ?? "100",
-      10
-    );
+    let windowMs = parseInt(process.env.RATE_LIMIT_WINDOW_MS ?? "60000", 10);
+    if (isNaN(windowMs) || windowMs <= 0) {
+      this.logger.warn(
+        `Invalid RATE_LIMIT_WINDOW_MS value '${process.env.RATE_LIMIT_WINDOW_MS}', using default 60000`
+      );
+      windowMs = 60000;
+    }
+
+    let maxRequests = parseInt(process.env.RATE_LIMIT_MAX ?? "100", 10);
+    if (isNaN(maxRequests) || maxRequests <= 0) {
+      this.logger.warn(
+        `Invalid RATE_LIMIT_MAX value '${process.env.RATE_LIMIT_MAX}', using default 100`
+      );
+      maxRequests = 100;
+    }
     const hits = new Map<string, { count: number; resetAt: number }>();
+
+    // Periodic cleanup of expired entries to prevent memory leaks
+    const cleanupInterval = setInterval(() => {
+      const now = Date.now();
+      for (const [key, entry] of hits) {
+        if (now > entry.resetAt) {
+          hits.delete(key);
+        }
+      }
+    }, windowMs);
+    cleanupInterval.unref();
 
     return (req: Request, res: Response, next: NextFunction) => {
       const ip = req.ip ?? req.socket.remoteAddress ?? "unknown";
