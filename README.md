@@ -22,6 +22,266 @@ Build custom tools, resources, and prompts that any MCP-compatible AI client can
 - ✅ **Dev Mode** — Hot-reload with `tsx watch` during development
 - ✅ **MCP Inspector** — Built-in script to test with the official inspector
 
+## Architecture Diagrams
+
+### High-Level Architecture
+
+```mermaid
+graph TB
+    subgraph Clients["MCP Clients"]
+        C1[Claude Desktop]
+        C2[VS Code Extension]
+        C3[Custom Client]
+    end
+
+    subgraph MCP_Server["MCP Server (Express)"]
+        direction TB
+        CORS[CORS Middleware]
+        RID[Request ID Middleware]
+        RL[Rate Limiter]
+        AUTH[Auth Middleware]
+        
+        subgraph Endpoints
+            MCP_EP["/mcp (POST/GET/DELETE)"]
+            HEALTH["/health"]
+            READY["/ready"]
+            WELL_KNOWN["/.well-known/oauth-protected-resource"]
+        end
+
+        subgraph Transport_Layer["Transport Layer"]
+            TRANSPORT[StreamableHTTP Transport]
+            SESSIONS[(Session Store)]
+        end
+
+        subgraph MCP_Core["MCP Server Core"]
+            MCP_SDK[McpServer SDK]
+            subgraph Registries
+                TR[ToolRegistry]
+                RR[ResourceRegistry]
+                PR[PromptRegistry]
+            end
+        end
+    end
+
+    subgraph Auth_Server["Keycloak (Auth Server)"]
+        KC_REALM[Realm: mcp]
+        KC_CLIENT[Client: mcp-client]
+        KC_USER[User: mcpuser]
+    end
+
+    C1 & C2 & C3 -->|"HTTP/SSE"| CORS
+    CORS --> RID --> RL --> AUTH
+    AUTH -->|"Protected"| MCP_EP
+    AUTH -.->|"Excluded"| HEALTH & READY & WELL_KNOWN
+    MCP_EP --> TRANSPORT
+    TRANSPORT <--> SESSIONS
+    TRANSPORT <--> MCP_SDK
+    MCP_SDK --> TR & RR & PR
+    AUTH -.->|"Validate JWT"| Auth_Server
+```
+
+### MCP Request Lifecycle
+
+```mermaid
+sequenceDiagram
+    participant Client as MCP Client
+    participant Server as MCP Server (:3000)
+    participant Transport as StreamableHTTP Transport
+    participant MCP as McpServer (SDK)
+    participant Registry as Tool/Resource/Prompt Registry
+
+    Note over Client,Registry: Session Initialization
+    Client->>Server: POST /mcp (initialize request)
+    Server->>Server: CORS → Request ID → Rate Limit → Auth
+    Server->>Transport: Create new transport (sessionId = UUID)
+    Transport->>MCP: Connect McpServer instance
+    MCP->>Registry: Register tools, resources, prompts
+    Transport->>Server: Handle initialize request
+    Server-->>Client: 200 OK + Mcp-Session-Id header<br/>(capabilities, server info)
+
+    Note over Client,Registry: Normal Operation
+    Client->>Server: POST /mcp + Mcp-Session-Id header<br/>(e.g., tools/call)
+    Server->>Transport: Route to existing transport
+    Transport->>MCP: Process JSON-RPC message
+    MCP->>Registry: Execute tool / read resource / get prompt
+    Registry-->>MCP: Result
+    MCP-->>Transport: JSON-RPC response
+    Transport-->>Server: Response
+    Server-->>Client: 200 OK (result)
+
+    Note over Client,Registry: SSE Streaming (Optional)
+    Client->>Server: GET /mcp + Mcp-Session-Id header
+    Server->>Transport: Open SSE stream
+    Transport-->>Client: Server-Sent Events (streaming)
+
+    Note over Client,Registry: Session Teardown
+    Client->>Server: DELETE /mcp + Mcp-Session-Id header
+    Server->>Transport: Close transport
+    Transport->>MCP: Disconnect
+    Server-->>Client: 200 OK
+```
+
+### OAuth 2.1 Authentication Flow
+
+```mermaid
+sequenceDiagram
+    participant Client as MCP Client
+    participant Server as MCP Server (:3000)
+    participant Keycloak as Keycloak (:8080)
+
+    Note over Client,Keycloak: Step 1 — Discovery (RFC 9728)
+    Client->>Server: POST /mcp (no token)
+    Server-->>Client: 401 Unauthorized<br/>WWW-Authenticate: Bearer resource_metadata=".../.well-known/oauth-protected-resource"
+
+    Client->>Server: GET /.well-known/oauth-protected-resource
+    Server-->>Client: {"authorization_servers": ["http://localhost:8080/realms/mcp"], "scopes_supported": [...]}
+
+    Note over Client,Keycloak: Step 2 — Dynamic Client Registration (RFC 7591)
+    Client->>Keycloak: POST /realms/mcp/clients-registrations/openid-connect<br/>(register as a new client)
+    Keycloak-->>Client: {client_id, client_secret}
+
+    Note over Client,Keycloak: Step 3 — User Authorization
+    Client->>Keycloak: GET /realms/mcp/protocol/openid-connect/auth<br/>(redirect user to login)
+    Note right of Keycloak: User enters credentials<br/>(mcpuser / mcppass)
+    Keycloak-->>Client: Authorization code (via redirect)
+
+    Note over Client,Keycloak: Step 4 — Token Exchange
+    Client->>Keycloak: POST /realms/mcp/protocol/openid-connect/token<br/>(exchange code for tokens)
+    Keycloak-->>Client: {access_token (JWT), refresh_token, expires_in}
+
+    Note over Client,Keycloak: Step 5 — Authenticated MCP Requests
+    Client->>Server: POST /mcp<br/>Authorization: Bearer <JWT>
+    Server->>Server: Extract token from header
+    Server->>Keycloak: GET /realms/mcp/protocol/openid-connect/certs (JWKS)
+    Note right of Server: Keys cached for 5 min
+    Server->>Server: Verify signature (RS256)<br/>Check exp, nbf, iss, aud
+    Server-->>Client: 200 OK (MCP response)
+```
+
+### JWT Validation Pipeline
+
+```mermaid
+flowchart TD
+    A[Incoming Request] --> B{Auth Enabled?}
+    B -->|No| Z[✅ Pass Through]
+    B -->|Yes| C{Path Excluded?}
+    C -->|"/health, /ready,<br/>/.well-known/*"| Z
+    C -->|No| D{Authorization<br/>Header Present?}
+    D -->|No| E[❌ 401 + WWW-Authenticate]
+    D -->|Yes| F[Extract Bearer Token]
+    F --> G{Token Format Valid?<br/>3 parts, base64url}
+    G -->|No| H[❌ 401 Malformed Token]
+    G -->|Yes| I{Token Expired?<br/>exp < now}
+    I -->|Yes| J[❌ 401 Token Expired]
+    I -->|No| K{Algorithm?}
+    K -->|HS256| L[Verify HMAC<br/>with MCP_JWT_SECRET]
+    K -->|RS256/384/512| M[Fetch JWKS<br/>from MCP_JWKS_URL]
+    M --> N[Find Key by kid]
+    N --> O[Verify RSA Signature<br/>via Web Crypto API]
+    L --> P{Signature Valid?}
+    O --> P
+    P -->|No| Q[❌ 401 Invalid Signature]
+    P -->|Yes| R{Issuer Valid?}
+    R -->|No| S[❌ 401 Invalid Issuer]
+    R -->|Yes| T{Audience Valid?}
+    T -->|No| U[❌ 401 Invalid Audience]
+    T -->|Yes| V[✅ Authenticated<br/>Attach clientId to request]
+```
+
+### Docker Compose Deployment
+
+```mermaid
+graph LR
+    subgraph Docker_Network["Docker Network"]
+        subgraph KC["Keycloak Container"]
+            KC_SVC["Keycloak Server<br/>:8080"]
+            KC_DB[(H2 Database)]
+        end
+
+        subgraph INIT["Init Container (one-shot)"]
+            INIT_SVC["keycloak-init.sh<br/>Provisions realm,<br/>client, user"]
+        end
+
+        subgraph MCP["MCP Server Container"]
+            MCP_SVC["Node.js MCP Server<br/>:3000"]
+        end
+    end
+
+    INIT -->|"Waits for health,<br/>then configures"| KC_SVC
+    MCP_SVC -->|"Validates JWTs<br/>via JWKS"| KC_SVC
+    
+    EXT[External Clients] -->|":3000"| MCP_SVC
+    EXT -->|":8080 (admin)"| KC_SVC
+```
+
+### Class Architecture
+
+```mermaid
+classDiagram
+    class BaseCapability {
+        <<abstract>>
+        #server: McpServer
+        +register()* void
+    }
+
+    class BaseRegistry~T~ {
+        <<abstract>>
+        #items: T[]
+        #server: McpServer
+        #logger: Logger
+        #createItems()* T[]
+        +register() void
+    }
+
+    class BaseTool {
+        <<abstract>>
+    }
+    class BaseResource {
+        <<abstract>>
+    }
+    class BasePrompt {
+        <<abstract>>
+    }
+
+    class ToolRegistry {
+        #createItems() BaseTool[]
+    }
+    class ResourceRegistry {
+        #createItems() BaseResource[]
+    }
+    class PromptRegistry {
+        #createItems() BasePrompt[]
+    }
+
+    class HelloWorldTool {
+        +register() void
+    }
+    class CalculatorTool {
+        +register() void
+    }
+    class FetchJsonTool {
+        +register() void
+    }
+
+    BaseCapability <|-- BaseTool
+    BaseCapability <|-- BaseResource
+    BaseCapability <|-- BasePrompt
+
+    BaseRegistry <|-- ToolRegistry
+    BaseRegistry <|-- ResourceRegistry
+    BaseRegistry <|-- PromptRegistry
+
+    BaseTool <|-- HelloWorldTool
+    BaseTool <|-- CalculatorTool
+    BaseTool <|-- FetchJsonTool
+
+    ToolRegistry o-- BaseTool : manages
+    ResourceRegistry o-- BaseResource : manages
+    PromptRegistry o-- BasePrompt : manages
+```
+
+---
+
 ## Quick Start
 
 ### Option 1: Docker Compose (Recommended — includes auth)
